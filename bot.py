@@ -1,419 +1,335 @@
-import asyncio
-import json
-import os
-import secrets
-import subprocess
+"""Command handlers. All methods run on one worker thread except collect jobs."""
+from __future__ import annotations
+
+import logging
+import threading
 import time
-from collections import OrderedDict
-from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
-from fastapi import FastAPI, Header, HTTPException, Request
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from . import collector, convert, formats, links, npvs
+from .telegram import Telegram, TelegramError
 
-from npvs_crypto import NpvInvalidPassword, NpvPasswordRequired, looks_like_binary_npvs
-from npvs_recovery import decrypt_npvs_bytes, inspect_npvs_bytes
+log = logging.getLogger("npvbot")
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
-if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN is missing. Set it in the service environment.")
-if len(WEBHOOK_SECRET) < 16:
-    raise RuntimeError("WEBHOOK_SECRET must contain at least 16 characters.")
-
-MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MiB: deliberate limit for the 512 MiB plan
+MAX_FILE_SIZE = 2 * 1024 * 1024  # real config files are a few KB
 MAX_TEXT_SIZE = 256 * 1024
-NODE_TIMEOUT = 45
-NODE_HEAP_MB = 96
-NODE_SCRIPT = Path(__file__).with_name("npv_core.js")
-ALLOWED_SUFFIXES = {".npvt", ".npvs", ".txt", ".json", ".ovpn", ".conf"}
 PENDING_TTL = 15 * 60
-PENDING_MAX_USERS = 3
-MAX_WEBHOOK_BODY = 1024 * 1024
+PENDING_MAX = 3
+MAX_PASS_ATTEMPTS = 5
+LINKS_AS_DOCUMENT = 30
+MAX_CHANNELS = 10
+SUFFIXES = {".npvt", ".npvs", ".txt", ".json", ".ovpn", ".conf"} | formats.PANTEGNOS_EXTENSIONS
 
-# Render Free has 0.1 CPU / 512 MB RAM. One conversion at a time avoids
-# multiplying the Python + Node working sets under webhook bursts.
-CONVERSION_LOCK = asyncio.Lock()
-# process_update() is called directly by FastAPI (not through PTB update_queue),
-# so an explicit lock is required to serialize webhook deliveries.
-WEBHOOK_UPDATE_LOCK = asyncio.Lock()
-PENDING: OrderedDict[int, tuple[bytes, str, float]] = OrderedDict()
+HELP = """ربات تبدیل و ساخت کانفیگ
 
-telegram_app = (
-    Application.builder()
-    .token(BOT_TOKEN)
-    .concurrent_updates(False)
-    .connection_pool_size(4)
-    .pool_timeout(10)
-    .build()
-)
+📄 فایل بفرست (.npvt .npvs .ovpn .conf .txt .json .v2box .slip .nm .hat .dark) تا لینک یا محتوایش را بگیری.
+🔗 لینک vless/vmess/trojan/ss/socks/wireguard بفرست تا کانفیگ کامل Xray بسازم.
 
+/config لینک‌ها [پورت 2080] [بلاک تبلیغات] [0.0.0.0]
+/links لینک‌ها — فقط outbound ها
+/pass رمز — رمز فایل در انتظار (/cancel برای حذف)
+/id — آیدی عددی تو (برای ALLOWED_USERS)
+/collect [@کانال‌ها] [تعداد] — فایل‌های npvt جدید کانال‌های عمومی
+/configs [@کانال‌ها] — آخرین لینک‌های پروکسی کانال‌ها
+/channels @ch1 @ch2 — ذخیرهٔ کانال‌ها
+/collect_reset — فراموش کردن حافظهٔ جمع‌آوری
 
-class _NpvsBinary(Exception):
-    """Signal that the Node parser should not handle this binary envelope."""
+رمز حدس زده نمی‌شود و فایل‌های ارسالی روی دیسک ذخیره نمی‌شوند."""
 
 
-async def _send_chat_message(message, text: str) -> None:
-    await message.get_bot().send_message(chat_id=message.chat_id, text=text)
+@dataclass
+class Pending:
+    data: bytes
+    name: str
+    module: object
+    expires: float
+    attempts: int = 0
 
 
-def _cleanup_pending() -> None:
-    now = time.monotonic()
-    expired = [uid for uid, (_, _, expires) in PENDING.items() if expires <= now]
-    for uid in expired:
-        PENDING.pop(uid, None)
+class Bot:
+    def __init__(self, api: Telegram, data_dir: Path, allowed: set[int] | None = None):
+        self.api = api
+        self.data_dir = data_dir
+        self.allowed = allowed or set()
+        self.pending: dict[int, Pending] = {}
+        self.collecting = threading.Lock()
 
+    # ------------------------------ dispatch ------------------------------
+    def handle(self, update: dict) -> None:
+        message = update.get("message")
+        if not message or "from" not in message:
+            return
+        chat, user = message["chat"]["id"], message["from"]["id"]
+        text = message.get("text") or message.get("caption") or ""
+        if text.split("@")[0].strip() == "/id":
+            self.api.send(chat, f"آیدی عددی تو: {user}")
+            return
+        if self.allowed and user not in self.allowed:
+            return
+        self.cleanup()
+        private = message["chat"].get("type", "private") == "private"
+        try:
+            if "document" in message:
+                self.document(chat, user, message["document"], private)
+            elif text.startswith("/"):
+                self.command(chat, user, message, text)
+            elif text:
+                self.text(chat, user, text, private)
+        except TelegramError as exc:
+            log.warning("%s", exc)
+            self.api.send(chat, "ارتباط با تلگرام یا دریافت فایل ناموفق بود؛ دوباره تلاش کن.")
+        except Exception:
+            log.exception("update failed")
+            self.api.send(chat, "خطای داخلی رخ داد.")
 
-def _expire_pending(user_id: int, expected_expiry: float) -> None:
-    current = PENDING.get(user_id)
-    # A previous timer must not erase a newer file for the same user.
-    if current and current[2] == expected_expiry:
-        PENDING.pop(user_id, None)
+    def cleanup(self) -> None:
+        now = time.monotonic()
+        for user in [u for u, p in self.pending.items() if p.expires <= now]:
+            del self.pending[user]
 
+    def command(self, chat: int, user: int, message: dict, text: str) -> None:
+        head, *rest = text.split(maxsplit=1)
+        name = head[1:].split("@")[0].lower()
+        args = rest[0].strip() if rest else ""
+        reply = message.get("reply_to_message") or {}
+        if name in ("start", "help"):
+            self.api.send(chat, HELP)
+        elif name == "pass":
+            self.password(chat, user, message, args)
+        elif name == "cancel":
+            removed = self.pending.pop(user, None)
+            self.api.send(chat, "فایل از حافظه پاک شد." if removed else "فایلی در انتظار نیست.")
+        elif name in ("config", "links"):
+            typed, options = links.split_links(args)
+            quoted = reply.get("text") or reply.get("caption") or ""
+            # Options come only from what the user typed, never from quoted posts.
+            body = args if typed or not quoted else quoted
+            if not body:
+                self.api.send(chat, "لینک را بعد از دستور بنویس یا روی پیام لینک‌دار ریپلای کن.")
+                return
+            self.config(chat, body, options if typed or quoted else "",
+                        outbounds_only=name == "links")
+        elif name in ("collect", "configs", "channels"):
+            self.channels_command(chat, name, args)
+        elif name == "collect_reset":
+            if not self.collecting.acquire(blocking=False):
+                self.api.send(chat, "یک اسکن در حال اجراست؛ کمی بعد بفرست.")
+                return
+            try:
+                state = collector.load_state(self.state_path(chat))
+                state.update(checkpoints={}, queue={}, seen=[])
+                collector.save_state(self.state_path(chat), state)
+            finally:
+                self.collecting.release()
+            self.api.send(chat, "حافظهٔ جمع‌آوری پاک شد.")
+        else:
+            self.api.send(chat, "دستور ناشناخته. /help")
 
-def _store_pending(user_id: int, data: bytes, source_name: str) -> bool:
-    _cleanup_pending()
-    PENDING.pop(user_id, None)
-    if len(PENDING) >= PENDING_MAX_USERS:
-        return False
-    expires = time.monotonic() + PENDING_TTL
-    PENDING[user_id] = (data, source_name, expires)
-    asyncio.get_running_loop().call_later(PENDING_TTL, _expire_pending, user_id, expires)
-    return True
+    # ------------------------------- inputs -------------------------------
+    def document(self, chat: int, user: int, doc: dict, private: bool = True) -> None:
+        name = doc.get("file_name") or "input.txt"
+        if Path(name).suffix.lower() not in SUFFIXES:
+            if private:  # stay quiet about unrelated files in groups
+                self.api.send(chat, "این پسوند پشتیبانی نمی‌شود. /help")
+            return
+        if doc.get("file_size", 0) > MAX_FILE_SIZE:
+            self.api.send(chat, "حداکثر حجم فایل ۱۰ مگابایت است.")
+            return
+        self.process(chat, user, self.api.download(doc["file_id"], MAX_FILE_SIZE), name)
 
+    def text(self, chat: int, user: int, text: str, private: bool = True) -> None:
+        data = text.encode("utf-8")
+        if len(data) > MAX_TEXT_SIZE:
+            self.api.send(chat, "متن بیش از حد بزرگ است.")
+            return
+        low = text.strip().lower()
+        ovpn = low.startswith("client") and "\nremote " in low
+        if links.extract_links(text):  # includes base64 subscription bodies
+            self.config(chat, text)
+        elif (ovpn or formats.find_module("input.txt", data)
+              or npvs.looks_like_binary_npvs(data)
+              or any(mark in low for mark in ("npvt", "npvo1", "://"))):
+            self.process(chat, user, data, "متن ارسالی")
+        elif private:
+            self.api.send(chat, "لینک یا فایل کانفیگ بفرست. /help")
 
-def _drop_pending(user_id: int) -> None:
-    PENDING.pop(user_id, None)
-
-
-def convert_bytes(data: bytes) -> dict:
-    """Run the original JS converter with a capped heap and bounded runtime."""
-    result = subprocess.run(
-        ["node", f"--max-old-space-size={NODE_HEAP_MB}", str(NODE_SCRIPT)],
-        input=data,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=NODE_TIMEOUT,
-        check=False,
-        env={**os.environ, "NODE_OPTIONS": "--max-old-space-size=96"},
-    )
-    if result.returncode != 0:
-        message = result.stderr.decode("utf-8", errors="replace").strip()
-        if message == "NPVS_BINARY":
-            raise _NpvsBinary()
-        raise ValueError(message[:700] or "فرمت ورودی قابل تبدیل نیست.")
-    try:
-        payload = json.loads(result.stdout.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError("پاسخ مبدل معتبر نیست.") from exc
-    if not isinstance(payload, dict):
-        raise ValueError("ساختار خروجی مبدل معتبر نیست.")
-    return payload
-
-
-def _convert_decrypted_plaintext(plaintext: str) -> dict:
-    return convert_bytes(plaintext.encode("utf-8"))
-
-
-def convert_npvs_binary(data: bytes, password: str = "") -> tuple[dict, str]:
-    """Inspect/decrypt supported NPVS formats, then reuse the existing parser."""
-    recovered = decrypt_npvs_bytes(data, password=password)
-    payload = _convert_decrypted_plaintext(recovered.plaintext)
-    return payload, recovered.creator_message
-
-
-def convert_smart(data: bytes, password: str = "") -> tuple[dict, str]:
-    """Select the conservative NPVS path or the legacy text/NPVT converter."""
-    if looks_like_binary_npvs(data):
-        return convert_npvs_binary(data, password)
-    try:
-        return convert_bytes(data), ""
-    except _NpvsBinary:
-        return convert_npvs_binary(data, password)
-
-
-async def send_result(
-    update: Update,
-    data: bytes,
-    source_name: str = "متن ارسالی",
-    password: str = "",
-    *,
-    from_pending: bool = False,
-) -> bool:
-    message = update.effective_message
-    user_id = update.effective_user.id if update.effective_user else 0
-    try:
-        async with CONVERSION_LOCK:
-            result = await asyncio.to_thread(convert_smart, data, password)
-        payload, creator_msg = result
-    except NpvPasswordRequired as exc:
-        if from_pending:
-            await _send_chat_message(message, 
-                "برای این فایل رمز عبور لازم است. رمز را با دستور /pass دوباره بفرست؛ "
-                "فایل تا پایان مهلت در حافظه می‌ماند."
-            )
+    # ----------------------------- conversion -----------------------------
+    def process(self, chat: int, user: int, data: bytes, name: str, password: str = "") -> bool:
+        """Decode/convert one input. Returns True when the pending file is done with."""
+        module = None
+        if not npvs.looks_like_binary_npvs(data):
+            module = formats.find_module(name, data)
+        try:
+            if module:
+                output = module.decode(data, password)
+            else:
+                payload, creator = convert.convert(data, password)
+        except (npvs.NpvPasswordRequired, formats.ConfigPasswordRequired):
+            self.pending.pop(user, None)
+            while len(self.pending) >= PENDING_MAX:
+                del self.pending[min(self.pending, key=lambda u: self.pending[u].expires)]
+            self.pending[user] = Pending(data, name, module, time.monotonic() + PENDING_TTL)
+            self.api.send(chat, "این فایل رمز می‌خواهد. در چت خصوصی بفرست:\n/pass رمز\n"
+                                "فایل ۱۵ دقیقه فقط در حافظه می‌ماند. حذف: /cancel")
             return False
-        stored = _store_pending(user_id, data, source_name)
-        if not stored:
-            await _send_chat_message(message, 
-                "ظرفیت فایل‌های منتظر رمز پر است. برای آزادسازی حافظه، یکی از فایل‌های قبلی را با /cancel پاک کن."
-            )
+        except (npvs.NpvInvalidPassword, formats.ConfigInvalidPassword) as exc:
+            item = self.pending.get(user)
+            if not item:
+                self.api.send(chat, str(exc)[:500])
+                return False
+            item.attempts += 1
+            if item.attempts >= MAX_PASS_ATTEMPTS:
+                del self.pending[user]
+                self.api.send(chat, "رمز اشتباه؛ تلاش‌ها تمام شد و فایل حذف شد.")
+            else:
+                self.api.send(chat, f"رمز اشتباه است. {MAX_PASS_ATTEMPTS - item.attempts} تلاش باقی مانده.")
             return False
-        extra = str(exc).strip()
-        await _send_chat_message(message, 
-            "این فایل NPVS رمز عبور می‌خواهد. رمز صحیح را با دستور زیر بفرست:\n"
-            "/pass رمز-عبور\n\n"
-            "فایل حداکثر ۱۵ دقیقه فقط در حافظهٔ بات نگه داشته می‌شود. "
-            "برای حذف فایل منتظر رمز از حافظه: /cancel\n"
-            "نکتهٔ امنیتی: رمز را فقط در گفت‌وگوی خصوصی با بات بفرست."
-            + (f"\n{extra[:300]}" if extra and "پیام سازنده" in extra else "")
-        )
-        return False
-    except NpvInvalidPassword as exc:
-        await _send_chat_message(message, 
-            f"{str(exc)}\nفایل هنوز در حافظه و در مهلت ۱۵ دقیقه‌ای باقی است؛ رمز را دوباره با /pass بفرست."
-        )
-        return False
-    except (ValueError, json.JSONDecodeError, subprocess.TimeoutExpired) as exc:
-        await _send_chat_message(message, f"تبدیل انجام نشد: {str(exc)[:700]}")
-        return False
-    except Exception:
-        await _send_chat_message(message, "خطای داخلی هنگام تبدیل رخ داد. بعداً دوباره تلاش کن.")
-        return False
+        except ValueError as exc:  # includes ConfigDecodeError and bad UTF-8
+            self.api.send(chat, f"تبدیل انجام نشد: {str(exc)[:700]}")
+            return False
+        except Exception as exc:  # damaged or hostile file
+            log.warning("decode failed: %s", type(exc).__name__)
+            self.api.send(chat, "فایل خراب است یا ساختارش ناشناخته است.")
+            return False
 
-    if from_pending:
-        _drop_pending(user_id)
-
-    links = payload.get("links", [])
-    notes = payload.get("notes", [])
-    if not links:
-        extra = "\nموارد تبدیل‌نشده: " + ", ".join(notes[:20]) if notes else ""
-        await _send_chat_message(message, "لینک قابل‌استخراجی پیدا نشد." + extra)
-        if creator_msg:
-            await _send_chat_message(message, f"پیام سازنده: {creator_msg[:500]}")
+        if module:
+            self.deliver(chat, f"// {module.name} — {name}\n\n{output}", "decoded.txt")
+            return True
+        found = [str(x) for x in payload.get("links", [])]
+        if not found:
+            self.api.send(chat, "لینک قابل‌استخراجی پیدا نشد.")
+        else:
+            body = "\n".join(found)
+            header = f"تبدیل شد — {name} — {len(found)} لینک"
+            # A long link (ovpn://) split over messages would be unusable.
+            if len(found) > LINKS_AS_DOCUMENT or len(body) > 3500:
+                if not self.api.send_document(chat, "v2ray-links.txt", body.encode(), header):
+                    self.api.send(chat, body)
+            else:
+                self.api.send(chat, f"{header}\n\n{body}")
+        if creator:
+            self.api.send(chat, f"پیام سازنده: {creator[:500]}")
+        if payload.get("notes"):
+            self.api.send(chat, "تبدیل‌نشده: " + ", ".join(map(str, payload["notes"][:30])))
         return True
 
-    header = f"تبدیل انجام شد\nفایل: {source_name}\nتعداد لینک: {len(links)}\n\n"
-    chunks = []
-    current = header
-    for link in links:
-        line = str(link) + "\n"
-        if len(current) + len(line) > 3500:
-            chunks.append(current.rstrip())
-            current = ""
-        current += line
-    if current.strip():
-        chunks.append(current.rstrip())
+    def deliver(self, chat: int, text: str, filename: str) -> None:
+        if len(text) <= 3900 or not self.api.send_document(chat, filename, text.encode()):
+            self.api.send(chat, text)
 
-    for chunk in chunks:
-        await _send_chat_message(message, chunk)
-    if creator_msg:
-        await _send_chat_message(message, f"پیام سازنده: {creator_msg[:500]}")
-    if notes:
-        await _send_chat_message(message, "برخی موارد قابل تبدیل نبودند: " + ", ".join(map(str, notes[:30])))
-    return True
+    def password(self, chat: int, user: int, message: dict, password: str) -> None:
+        try:
+            self.api.call("deleteMessage", {"chat_id": chat, "message_id": message["message_id"]})
+        except TelegramError:
+            self.api.send(chat, "پیام رمز حذف نشد؛ خودت پاکش کن.")
+        if message["chat"].get("type") != "private":
+            self.api.send(chat, "رمز را فقط در چت خصوصی بفرست.")
+            return
+        item = self.pending.get(user)
+        if not item:
+            self.api.send(chat, "فایلی در انتظار رمز نیست؛ دوباره ارسالش کن.")
+        elif not password:
+            self.api.send(chat, "شکل درست: /pass رمز")
+        elif self.process(chat, user, item.data, item.name, password):
+            self.pending.pop(user, None)
 
+    def config(self, chat: int, text: str, options: str = "",
+               outbounds_only: bool = False) -> None:
+        if len(text.encode()) > MAX_TEXT_SIZE:
+            self.api.send(chat, "متن بیش از حد بزرگ است.")
+            return
+        try:
+            if outbounds_only:
+                outbounds, errors = links.build_xray_outbounds(text)
+                if not outbounds:
+                    raise links.LinkParseError("لینک معتبری پیدا نشد. " + " | ".join(errors[:3]))
+                output, filename, count = (links.outbounds_to_json(outbounds),
+                                           "xray-outbounds.json", len(outbounds))
+            else:
+                config = links.build_config_from_text(text, options[:200])
+                output, filename = links.config_to_json(config), "v2ray-config.json"
+                count = len(config["outbounds"]) - 2
+                listen = config["inbounds"][0]["listen"]
+        except links.LinkParseError as exc:
+            self.api.send(chat, f"ساخت کانفیگ ممکن نشد: {str(exc)[:500]}")
+            return
+        caption = f"تعداد سرور: {count}"
+        if not outbounds_only:
+            if count > 1:
+                caption += " (انتخاب خودکار سریع‌ترین)"
+            if config.get("_skipped"):
+                caption += f"\nرد شد: {len(config['_skipped'])} — {config['_skipped'][0]}"
+            if config.get("_insecure"):
+                caption += "\n⚠️ Xray دیگر insecure ندارد؛ گواهی نامعتبر وصل نمی‌شود."
+        if not outbounds_only and listen == "0.0.0.0":
+            caption += "\n⚠️ پراکسی بدون رمز روی کل شبکهٔ محلی باز است."
+        if not self.api.send_document(chat, filename, output.encode(), caption):
+            self.api.send(chat, output)
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.effective_message.reply_text(
-        "ربات تبدیل NapsternetV به V2Ray\n\n"
-        "فایل‌های .npvt، .npvs، .txt، .json و .ovpn/.conf را ارسال کن؛ "
-        "متن یا لینک npvt:// هم مستقیم قابل ارسال است.\n\n"
-        "فرمت‌های خروجی شامل VLESS، VMess، Shadowsocks، Trojan و ovpn:// هستند.\n\n"
-        "بازیابی NPVS رمزدار: نسخه‌های 0، 1 و 5 با AppKey مجاز یا رمز صحیح پشتیبانی می‌شوند. "
-        "اگر رمز لازم باشد، دستور /pass رمز را بفرست.\n\n"
-        "دستورات: /inspect (در پاسخ به فایل NPVS)، /pass، /cancel و /help\n"
-        "این بات brute-force یا حدس‌زدن رمز انجام نمی‌دهد و فایل‌ها را روی دیسک ذخیره نمی‌کند."
-    )
+    # ------------------------------ collector -----------------------------
+    def state_path(self, chat: int) -> Path:
+        return self.data_dir / f"{int(chat)}.json"
 
+    def channels_command(self, chat: int, command: str, args: str) -> None:
+        names, limit = [], None
+        for token in args.split():
+            if token.isdigit():
+                limit = max(1, min(int(token), 20))
+            elif collector.channel_name(token):
+                names.append(collector.channel_name(token))
+        names = list(dict.fromkeys(names))[:MAX_CHANNELS]
+        # A scan takes many seconds; keep it off the worker, one at a time.
+        if not self.collecting.acquire(blocking=False):
+            self.api.send(chat, "یک اسکن در حال اجراست؛ کمی بعد بفرست.")
+            return
+        started = False
+        try:
+            state = collector.load_state(self.state_path(chat))
+            if command == "channels":
+                if names:
+                    state["channels"] = names
+                    collector.save_state(self.state_path(chat), state)
+                self.api.send(chat, "کانال‌ها: " + (" ".join(f"@{c}" for c in state["channels"]) or "خالی"))
+                return
+            if names and not state["channels"]:
+                state["channels"] = names
+            names = names or state["channels"]
+            if not names:
+                self.api.send(chat, f"مثال: /{command} @channel1 @channel2")
+                return
+            self.api.send(chat, "در حال اسکن…")
+            threading.Thread(target=self.scan_job, daemon=True,
+                             args=(chat, command, names, limit, state)).start()
+            started = True
+        finally:
+            if not started:
+                self.collecting.release()
 
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await start(update, context)
-
-
-async def inspect_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Inspect a replied-to NPVS document without decrypting or persisting it."""
-    message = update.effective_message
-    replied = message.reply_to_message if message else None
-    doc = replied.document if replied else None
-    if not doc:
-        await message.reply_text("برای بررسی، روی پیامِ حاوی فایل .npvs ریپلای کن و /inspect را بفرست.")
-        return
-    filename = doc.file_name or "input.npvs"
-    if Path(filename).suffix.lower() not in {".npvs", ".txt"}:
-        await message.reply_text("/inspect فقط فایل .npvs یا متن Base64 آن را بررسی می‌کند.")
-        return
-    if doc.file_size and doc.file_size > MAX_FILE_SIZE:
-        await message.reply_text("حداکثر حجم فایل برای این پلن ۱۰ مگابایت است.")
-        return
-    tg_file = await context.bot.get_file(doc.file_id)
-    data = bytes(await tg_file.download_as_bytearray())
-    if len(data) > MAX_FILE_SIZE:
-        await message.reply_text("حداکثر حجم فایل برای این پلن ۱۰ مگابایت است.")
-        return
-    info = inspect_npvs_bytes(data)
-    status = "پشتیبانی می‌شود" if info.supported_by_engine else "پشتیبانی نمی‌شود"
-    wrapped = "\nپاکت داخل فایل به‌شکل Base64 بوده است." if info.is_base64_wrapped else ""
-    note = f"\nتوضیح: {info.reason}" if info.reason else ""
-    await message.reply_text(
-        f"نتیجهٔ بررسی NPVS\nفرمت: {info.label}\nوضعیت: {status}\nحجم: {len(data):,} بایت"
-        + wrapped + note
-    )
-    del data
-
-
-async def pass_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Supply the known passphrase for the last pending NPVS file."""
-    message = update.effective_message
-    user = update.effective_user
-    user_id = user.id if user else 0
-    raw_text = message.text or ""
-    command_parts = raw_text.split(maxsplit=1)
-    args = command_parts[1].strip() if len(command_parts) == 2 else ""
-    # Best-effort cleanup: command arguments otherwise remain visible in chat history.
-    deleted = False
-    try:
-        await message.delete()
-        deleted = True
-    except Exception:
-        pass
-    if getattr(message.chat, "type", "private") != "private":
-        warning = "رمز را فقط در گفت‌وگوی خصوصی با بات بفرست."
-        if not deleted:
-            warning += " حذف پیام گروهی ناموفق بود؛ آن رمز را افشاشده فرض کن و دیگر استفاده نکن."
-        await _send_chat_message(message, warning)
-        return
-    if not deleted:
-        await _send_chat_message(message, "حذف خودکار پیام رمز ممکن نشد؛ برای امنیت، پیام /pass را دستی پاک کن.")
-
-    _cleanup_pending()
-    pending = PENDING.get(user_id)
-    if not args:
-        await _send_chat_message(message, 
-            "رمز را همراه دستور بفرست: /pass رمز-عبور\n"
-            "ابتدا فایل NPVS رمزدار را ارسال کن."
-        )
-        return
-    if not pending:
-        await _send_chat_message(message, 
-            "فایلی در انتظار رمز نیست یا مهلت ۱۵ دقیقه‌ای تمام شده است. فایل NPVS را دوباره بفرست."
-        )
-        return
-
-    data, source_name, _expires = pending
-    await send_result(update, data, source_name, password=args, from_pending=True)
-
-
-async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user_id = update.effective_user.id if update.effective_user else 0
-    existed = PENDING.pop(user_id, None) is not None
-    await update.effective_message.reply_text(
-        "فایل منتظر رمز از حافظه پاک شد." if existed else "فایلی در انتظار رمز وجود ندارد."
-    )
-
-
-async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    doc = update.effective_message.document
-    filename = doc.file_name or "input.txt"
-    suffix = Path(filename).suffix.lower()
-    if suffix not in ALLOWED_SUFFIXES:
-        await update.effective_message.reply_text(
-            "فقط فایل‌های .npvt، .npvs، .txt، .json و .ovpn/.conf پذیرفته می‌شوند."
-        )
-        return
-    if doc.file_size and doc.file_size > MAX_FILE_SIZE:
-        await update.effective_message.reply_text("حداکثر حجم فایل برای پلن رایگان ۱۰ مگابایت است.")
-        return
-
-    tg_file = await context.bot.get_file(doc.file_id)
-    data = bytes(await tg_file.download_as_bytearray())
-    if len(data) > MAX_FILE_SIZE:
-        await update.effective_message.reply_text("حداکثر حجم فایل برای پلن رایگان ۱۰ مگابایت است.")
-        return
-    await send_result(update, data, filename)
-    del data
-
-
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    text = update.effective_message.text or ""
-    if len(text.encode("utf-8")) > MAX_TEXT_SIZE:
-        await update.effective_message.reply_text("متن ورودی بیش از حد بزرگ است؛ حداکثر ۲۵۶ کیلوبایت.")
-        return
-    lowered = text.lower()
-    ovpn_like = text.lstrip().startswith("client\n") and "\nremote " in text
-    if not any(marker in lowered for marker in ("npvt://", "npvt1", "npvtsub1", "://", "npvo1")) and not ovpn_like:
-        await update.effective_message.reply_text(
-            "متن یا لینک کانفیگ را بفرست، یا فایل .npvt/.npvs/.ovpn را آپلود کن."
-        )
-        return
-    await send_result(update, text.encode("utf-8"))
-
-
-telegram_app.add_handler(CommandHandler("start", start))
-telegram_app.add_handler(CommandHandler("help", help_command))
-telegram_app.add_handler(CommandHandler("pass", pass_command))
-telegram_app.add_handler(CommandHandler("cancel", cancel_command))
-telegram_app.add_handler(CommandHandler("inspect", inspect_command))
-telegram_app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
-telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-
-
-@asynccontextmanager
-async def lifespan(_: FastAPI):
-    await telegram_app.initialize()
-    await telegram_app.start()
-    base_url = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
-    if not base_url:
-        raise RuntimeError("RENDER_EXTERNAL_URL is missing. Set it in the hosting environment.")
-    await telegram_app.bot.set_webhook(
-        url=f"{base_url}/telegram-webhook",
-        secret_token=WEBHOOK_SECRET,
-        allowed_updates=Update.ALL_TYPES,
-        max_connections=5,
-    )
-    try:
-        yield
-    finally:
-        await telegram_app.bot.delete_webhook()
-        await telegram_app.stop()
-        await telegram_app.shutdown()
-
-
-app = FastAPI(lifespan=lifespan)
-
-
-@app.get("/")
-async def health():
-    return {"status": "ok", "service": "npv-telegram-bot", "npvs": [0, 1, 5]}
-
-
-@app.post("/telegram-webhook")
-async def telegram_webhook(
-    request: Request,
-    x_telegram_bot_api_secret_token: str | None = Header(default=None),
-):
-    if not x_telegram_bot_api_secret_token or not secrets.compare_digest(
-        x_telegram_bot_api_secret_token, WEBHOOK_SECRET
-    ):
-        raise HTTPException(status_code=403, detail="Forbidden")
-    content_length = request.headers.get("content-length")
-    if content_length and content_length.isdigit() and int(content_length) > MAX_WEBHOOK_BODY:
-        raise HTTPException(status_code=413, detail="Update payload too large")
-
-    body = bytearray()
-    async for chunk in request.stream():
-        body.extend(chunk)
-        if len(body) > MAX_WEBHOOK_BODY:
-            raise HTTPException(status_code=413, detail="Update payload too large")
-    try:
-        payload = json.loads(body)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise HTTPException(status_code=400, detail="Invalid JSON update") from exc
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="Invalid update shape")
-
-    update = Update.de_json(payload, telegram_app.bot)
-    async with WEBHOOK_UPDATE_LOCK:
-        await telegram_app.process_update(update)
-    return {"ok": True}
+    def scan_job(self, chat: int, command: str, names: list[str], limit, state: dict) -> None:
+        try:
+            if command == "configs":
+                found, invalid = collector.collect_links(names, (limit or 20) * 5)
+                if found:
+                    self.api.send_document(chat, "channel-links.txt", "\n".join(found).encode(),
+                                           f"{len(found)} لینک (تست نشده‌اند)")
+                else:
+                    self.api.send(chat, "لینکی پیدا نشد.")
+            else:
+                invalid = collector.update_queue(state, names, collector.blocked_keywords())
+                items = collector.peek(state, limit or 10)
+                if not items:
+                    self.api.send(chat, "فایل جدیدی پیدا نشد.")
+                elif self.api.send(chat, collector.format_files(items), parse_mode="HTML",
+                                   link_preview_options={"is_disabled": True}):
+                    collector.mark_sent(state, items)
+                    if state["queue"]:
+                        self.api.send(chat, f"{len(state['queue'])} فایل دیگر در صف است؛ دوباره /collect بفرست.")
+                collector.save_state(self.state_path(chat), state)
+            if invalid:
+                self.api.send(chat, "خوانده نشد: " + " ".join(f"@{c}" for c in invalid))
+        except Exception:
+            log.exception("scan failed")
+            self.api.send(chat, "اسکن ناموفق بود.")
+        finally:
+            self.collecting.release()

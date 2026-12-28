@@ -271,6 +271,7 @@
     var params = {};
     if (!stream) return params;
     var network = txt(stream.network || "tcp");
+    if (network === "raw") network = "tcp";
     params.type = network;
     var security = txt(stream.security || "");
     if (security && security !== "none") params.security = security;
@@ -320,7 +321,7 @@
       if (xh.mode) params.mode = String(xh.mode);
       if (xh.extra) params.extra = JSON.stringify(xh.extra);
     } else if (network === "tcp") {
-      var tcp = stream.tcpSettings || {};
+      var tcp = stream.rawSettings || stream.tcpSettings || {};
       var ht2 = (tcp.header || {}).type;
       if (ht2 && ht2 !== "none") params.headerType = String(ht2);
     }
@@ -342,9 +343,14 @@
   }
 
   // ---------------- outbound -> URI ----------------
+  function endpoint(outbound) {
+    var s = outbound.settings || {};
+    var entry = (s.vnext && s.vnext[0]) || (s.servers && s.servers[0]) || s;
+    if (!entry.address) return null;
+    return { entry: entry, user: (entry.users && entry.users[0]) || entry };
+  }
   function vlessUri(outbound, stream, remarks) {
-    var entry = outbound.settings.vnext[0];
-    var user = entry.users[0];
+    var ep = endpoint(outbound), entry = ep.entry, user = ep.user;
     var params = { encryption: String(user.encryption || "none") };
     if (user.flow) params.flow = String(user.flow);
     var sp = streamParams(stream);
@@ -354,17 +360,20 @@
       (qs ? "?" + qs : "") + "#" + frag(remarks);
   }
   function vmessUri(outbound, stream, remarks) {
-    var entry = outbound.settings.vnext[0];
-    var user = entry.users[0];
+    var ep = endpoint(outbound), entry = ep.entry, user = ep.user;
     var sp = streamParams(stream);
     var security = txt(stream && stream.security);
+    var net = sp.type || "tcp", type = sp.headerType || "", path = sp.path || "";
+    if (net === "grpc") { path = sp.serviceName || ""; type = sp.mode || "gun"; }
+    else if (net === "kcp") path = sp.seed || "";
+    else if (net === "xhttp") type = sp.mode || "";
     var payload = {
       v: "2", ps: remarks,
       add: String(entry.address || ""), port: String(entry.port || ""),
       id: String(user.id || ""), aid: String(user.alterId || 0),
       scy: String(user.security || "auto"),
-      net: sp.type || "tcp", type: sp.headerType || "",
-      host: sp.host || "", path: sp.path || "",
+      net: net, type: type,
+      host: sp.host || "", path: path,
       tls: (security === "tls" || security === "reality") ? security : "",
       sni: sp.sni || "", fp: sp.fp || "", alpn: sp.alpn || ""
     };
@@ -372,23 +381,23 @@
     return "vmess://" + bytesToB64(new TextEncoder().encode(json));
   }
   function trojanUri(outbound, stream, remarks) {
-    var entry = outbound.settings.servers[0];
+    var entry = endpoint(outbound).entry;
     var params = {};
     if (entry.flow) params.flow = String(entry.flow);
     var sp = streamParams(stream);
     for (var k in sp) params[k] = sp[k];
+    if (!params.security) params.security = "none";  // trojan links default to TLS
     var qs = queryString(params);
     return "trojan://" + encodeURIComponentSafe(entry.password || "") + "@" +
       hostPort(entry.address, entry.port) + (qs ? "?" + qs : "") + "#" + frag(remarks);
   }
   function ssUri(outbound, remarks) {
-    var entry = outbound.settings.servers[0];
+    var entry = endpoint(outbound).entry;
     var userinfo = bytesToB64Url(new TextEncoder().encode(entry.method + ":" + entry.password));
     return "ss://" + userinfo + "@" + hostPort(entry.address, entry.port) + "#" + frag(remarks);
   }
   function socksUri(outbound, remarks) {
-    var entry = outbound.settings.servers[0];
-    var user = (entry.users && entry.users[0]) || {};
+    var ep = endpoint(outbound), entry = ep.entry, user = ep.user;
     var userinfo = "";
     if (user.user) {
       userinfo = encodeURIComponentSafe(user.user);
@@ -399,7 +408,7 @@
   }
 
   function outboundToUri(outbound, remarks) {
-    if (!outbound) return null;
+    if (!outbound || !endpoint(outbound)) return null;
     var proto = String(outbound.protocol || "").toLowerCase();
     var stream = outbound.streamSettings || {};
     if (proto === "vless") return vlessUri(outbound, stream, remarks);
