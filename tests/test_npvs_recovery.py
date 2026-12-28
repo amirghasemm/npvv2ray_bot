@@ -8,9 +8,9 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-import npvs_crypto
-from npvs_crypto import NpvInvalidPassword, NpvPasswordRequired
-from npvs_recovery import decrypt_npvs_bytes, detect_format, inspect_npvs_bytes
+from npvbot.npvs import crypto as npvs_crypto
+from npvbot.npvs.crypto import NpvInvalidPassword, NpvPasswordRequired
+from npvbot.npvs import decrypt_npvs_bytes, detect_format, inspect_npvs_bytes
 
 
 def _b64url(data: bytes) -> str:
@@ -164,7 +164,7 @@ class DetectorTests(unittest.TestCase):
 class DecryptionTests(unittest.TestCase):
     def setUp(self):
         # Reset the service singleton so the test is isolated.
-        import npvs_recovery.service as recovery_service
+        from npvbot import npvs as recovery_service
         recovery_service._DECRYPTER = None
         npvs_crypto._TABLES_CACHE = None
         npvs_crypto._TBOXES_V1_CACHE = None
